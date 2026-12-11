@@ -209,7 +209,7 @@ func printerArgs(o options) map[string]any {
 
 var printerFlags = []flagSpec{
 	{Name: "printer", Value: "NAME", Usage: "printer name, serial number, or Connect UUID (with several printers)"},
-	{Name: "via", Value: "ROUTE", Usage: "force a route: direct or connect"},
+	{Name: "via", Value: "ROUTE", Usage: "force a route: direct, local or connect"},
 	{Name: "json", Usage: "print the raw JSON result"},
 }
 

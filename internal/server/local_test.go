@@ -1,0 +1,272 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
+)
+
+const localToken = "pcl-test-token"
+
+// fakeLocal is a stand-in Prusa Connect Local server with one printer.
+type fakeLocal struct {
+	mu       sync.Mutex
+	state    string
+	calls    []string
+	commands []map[string]any // bodies POSTed to .../commands
+	printed  []map[string]any // bodies POSTed to .../print
+	query    map[string]string
+}
+
+func (f *fakeLocal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	if f.query == nil {
+		f.query = map[string]string{}
+	}
+	f.query[r.URL.Path] = r.URL.RawQuery
+	if r.Header.Get("Authorization") != "Bearer "+localToken {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"code":"core.auth/TOKEN_INVALID","title":"t","trace_id":"t1"}`)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	device := map[string]any{
+		"id": "dev-1", "kind": "printer", "name": "Core One", "model": "CoreOne", "serial": "SN9", "connected": true,
+		"state": map[string]any{"/state": f.state, "/temperature/bed": 59.9, "/temperature/bed_target": 60,
+			"/tools/0/nozzle_temp": 214.8, "/tools/0/nozzle_target_temp": 215, "/job/time_printing": 1284},
+		"job":   map[string]any{"id": "job-1", "display_name": "Benchy", "state": f.state, "progress": 37, "time_remaining_ms": 2160000, "running": true},
+		"verbs": []string{"core.command.home", "core.command.pause_print", "core.command.resume_print", "core.command.set_chamber_led_intensity"},
+	}
+	switch {
+	case r.URL.Path == "/api/v1/principal":
+		fmt.Fprint(w, `{"principal":"user:admin","username":"admin"}`)
+	case r.URL.Path == "/api/v1/devices":
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{device}, "total": 1, "limit": 50, "offset": 0})
+	case r.URL.Path == "/api/v1/devices/dev-1":
+		_ = json.NewEncoder(w).Encode(device)
+	case r.URL.Path == "/api/v1/devices/dev-1/capabilities":
+		fmt.Fprint(w, `{"device_id":"dev-1","capability_epoch":1,"profile_matched":true,"capabilities":[
+			{"key":"core.command.home","arguments":[{"name":"axis","key":"core.command.home#axis","type":"string","required":false,"enum":["X","XY","XYZ"]}]},
+			{"key":"core.command.pause_print","arguments":[]},
+			{"key":"core.command.resume_print","arguments":[]},
+			{"key":"core.command.stop_print","arguments":[]},
+			{"key":"core.command.set_chamber_led_intensity","arguments":[{"name":"chamber.led_intensity","key":"core.command.set_chamber_led_intensity#chamber.led_intensity","type":"integer","required":true,"minimum":0,"maximum":100,"unit":"percent"}]},
+			{"key":"core.feature.camera","arguments":[]}]}`)
+	case r.URL.Path == "/api/v1/devices/dev-1/commands" && r.Method == http.MethodPost:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.commands = append(f.commands, body)
+		fmt.Fprint(w, `{"ok":true,"command_id":"cmd-1","answer":"ok"}`)
+	case r.URL.Path == "/api/v1/devices/dev-1/print" && r.Method == http.MethodPost:
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.printed = append(f.printed, body)
+		f.state = "PRINTING"
+		fmt.Fprintf(w, `{"path":%q,"command":{"ok":true,"command_id":"cmd-2"}}`, body["path"])
+	case r.URL.Path == "/api/v1/devices/dev-1/files":
+		fmt.Fprint(w, `{"directory":{"path":"usb","name":"usb","folder":true,"size":0,"read_only":false},
+			"items":[{"path":"usb/a.bgcode","name":"a.bgcode","folder":false,"size":10,"read_only":false},
+			         {"path":"usb/b.bgcode","name":"b.bgcode","folder":false,"size":20,"read_only":false}]}`)
+	case r.URL.Path == "/api/v1/cameras":
+		fmt.Fprint(w, `{"items":[{"name":"cam1","type":"rtsp","device_id":"dev-1","formats":[],"serving":true,"snapshot":true,"stream":false,"watch":false}]}`)
+	case r.URL.Path == "/api/v1/cameras/cam1/snapshot":
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		_, _ = w.Write([]byte("\xff\xd8\xff\xe0fake-jpeg"))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"code":"core.printer/NOT_FOUND","title":"t"}`)
+	}
+}
+
+func (f *fakeLocal) lastCommand() map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.commands) == 0 {
+		return nil
+	}
+	return f.commands[len(f.commands)-1]
+}
+
+// localTools runs the MCP server with Prusa Connect Local paired to fl. With
+// fp nil the direct route isn't set up, so tools fall through to the server.
+func localTools(t *testing.T, fl *fakeLocal, fp *fakePrinter) *mcp.ClientSession {
+	t.Helper()
+	srv := httptest.NewServer(fl)
+	t.Cleanup(srv.Close)
+	lc := local.New(local.Config{URL: srv.URL}, localToken)
+	direct := fp
+	if direct == nil {
+		direct = &fakePrinter{}
+	}
+	return connectToolsWith(t, direct, func(s *Server) {
+		s.openLocal = func() (*local.Client, error) { return lc, nil }
+		if fp == nil {
+			s.link, s.linkErr = nil, link.ErrNotConfigured
+			s.openLink = func() (*link.Client, error) { return nil, link.ErrNotConfigured }
+		}
+	})
+}
+
+func TestLocalRouteServesThePrinterWhenThereIsNoDirectRoute(t *testing.T) {
+	cs := localTools(t, &fakeLocal{state: "PRINTING"}, nil)
+	text, isErr := call(t, cs, "get_printer", map[string]any{})
+	if isErr {
+		t.Fatal(text)
+	}
+	var out struct {
+		Via     string  `json:"via"`
+		Printer string  `json:"printer"`
+		Summary summary `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatal(err)
+	}
+	s := out.Summary
+	if out.Via != "local" || out.Printer != "Core One" || s.State != "PRINTING" {
+		t.Fatalf("got %s", text)
+	}
+	if s.Nozzle == nil || s.Nozzle.Actual != 214.8 || s.Bed == nil || *s.Bed.Target != 60 {
+		t.Fatalf("temperatures: %s", text)
+	}
+	if s.Job == nil || s.Job.Name != "Benchy" || *s.Job.TimeRemaining != 2160 || *s.Job.TimeElapsed != 1284 || s.Job.EndsAt == "" {
+		t.Fatalf("job: %s", text)
+	}
+}
+
+func TestDirectRouteStaysFirst(t *testing.T) {
+	fl := &fakeLocal{state: "IDLE"}
+	cs := localTools(t, fl, &fakePrinter{state: "IDLE"})
+	text, isErr := call(t, cs, "get_printer", map[string]any{})
+	if isErr || !strings.Contains(text, `"via":"direct"`) {
+		t.Fatalf("get_printer: %s", text)
+	}
+	if len(fl.calls) != 0 {
+		t.Fatalf("the local server was asked although the printer answered: %v", fl.calls)
+	}
+	// via=local forces it.
+	if text, isErr := call(t, cs, "get_printer", map[string]any{"via": "local"}); isErr || !strings.Contains(text, `"via":"local"`) {
+		t.Fatalf("via=local: %s", text)
+	}
+}
+
+func TestLocalCommandsAreVerbsWithTextArguments(t *testing.T) {
+	fl := &fakeLocal{state: "IDLE"}
+	cs := localTools(t, fl, nil)
+	text, isErr := call(t, cs, "send_command", map[string]any{"command": "SET_CHAMBER_LED_INTENSITY", "kwargs": map[string]any{"chamber.led_intensity": 50}})
+	if isErr {
+		t.Fatal(text)
+	}
+	got := fl.lastCommand()
+	args, _ := got["args"].(map[string]any)
+	if got["verb"] != "core.command.set_chamber_led_intensity" || args["chamber.led_intensity"] != "50" {
+		t.Fatalf("sent %v", got)
+	}
+	if !strings.Contains(text, `"command_id":"cmd-1"`) || !strings.Contains(text, `"via":"local"`) {
+		t.Fatalf("result: %s", text)
+	}
+
+	text, isErr = call(t, cs, "send_command", map[string]any{"command": "BEEP"})
+	if !isErr || !strings.Contains(text, "does not support BEEP") || !strings.Contains(text, "SET_CHAMBER_LED_INTENSITY") {
+		t.Fatalf("unknown command: %s", text)
+	}
+
+	text, isErr = call(t, cs, "list_supported_commands", map[string]any{})
+	if isErr || !strings.Contains(text, `"command":"HOME"`) || strings.Contains(text, "core.feature.camera") {
+		t.Fatalf("list: %s", text)
+	}
+	if !strings.Contains(text, `"allowed":false,"args":[],"command":"STOP_PRINT"`) {
+		t.Fatalf("stop_print should be listed and not allowed for this token: %s", text)
+	}
+}
+
+func TestLocalPlateCheck(t *testing.T) {
+	fl := &fakeLocal{state: "FINISHED"}
+	cs := localTools(t, fl, nil)
+	text, isErr := call(t, cs, "send_command", map[string]any{"command": "home", "kwargs": map[string]any{"axis": "XYZ"}})
+	if !isErr || !strings.Contains(text, "plate_clear") {
+		t.Fatalf("HOME after a finished print: %s", text)
+	}
+	if fl.lastCommand() != nil {
+		t.Fatal("homed without plate_clear")
+	}
+	if text, isErr := call(t, cs, "start_print", map[string]any{"path": "/usb/a.bgcode"}); !isErr || !strings.Contains(text, "plate_clear") {
+		t.Fatalf("start_print after a finished print: %s", text)
+	}
+	text, isErr = call(t, cs, "start_print", map[string]any{"path": "/usb/a.bgcode", "plate_clear": true})
+	if isErr || !strings.Contains(text, `"printing":true`) {
+		t.Fatalf("start_print: %s", text)
+	}
+	if len(fl.printed) != 1 || fl.printed[0]["path"] != "/usb/a.bgcode" {
+		t.Fatalf("printed %v", fl.printed)
+	}
+}
+
+func TestLocalControlPrint(t *testing.T) {
+	fl := &fakeLocal{state: "PRINTING"}
+	cs := localTools(t, fl, nil)
+	if text, isErr := call(t, cs, "control_print", map[string]any{"action": "resume"}); !isErr || !strings.Contains(text, "only a paused print resumes") {
+		t.Fatalf("resume while printing: %s", text)
+	}
+	text, isErr := call(t, cs, "control_print", map[string]any{"action": "pause"})
+	if isErr || fl.lastCommand()["verb"] != "core.command.pause_print" || !strings.Contains(text, `"state_before":"PRINTING"`) {
+		t.Fatalf("pause: %s / %v", text, fl.lastCommand())
+	}
+	fl.state = "IDLE"
+	if text, isErr := call(t, cs, "control_print", map[string]any{"action": "stop"}); !isErr || !strings.Contains(text, "no job to stop") {
+		t.Fatalf("stop while idle: %s", text)
+	}
+}
+
+func TestLocalCameraAndFiles(t *testing.T) {
+	fl := &fakeLocal{state: "IDLE"}
+	cs := localTools(t, fl, nil)
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_camera_snapshot", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("snapshot: %v %+v", err, res)
+	}
+	var sawImage bool
+	for _, c := range res.Content {
+		if img, ok := c.(*mcp.ImageContent); ok && img.MIMEType == "image/jpeg" {
+			sawImage = true
+		}
+	}
+	if !sawImage {
+		t.Fatal("no image")
+	}
+
+	text, isErr := call(t, cs, "list_printer_files", map[string]any{"path": "/usb", "limit": 1})
+	if isErr || !strings.Contains(text, "usb/a.bgcode") || strings.Contains(text, "usb/b.bgcode") || !strings.Contains(text, `"next_offset":1`) {
+		t.Fatalf("files: %s", text)
+	}
+	if q := fl.query["/api/v1/devices/dev-1/files"]; q != "path=usb" {
+		t.Fatalf("asked for %q, want the storage-prefixed path=usb", q)
+	}
+}
+
+func TestLocalStatusNeverShowsTheToken(t *testing.T) {
+	cs := localTools(t, &fakeLocal{state: "IDLE"}, nil)
+	text, isErr := call(t, cs, "connection_status", map[string]any{})
+	if isErr || !strings.Contains(text, `"local":{`) || !strings.Contains(text, `"user":"admin"`) {
+		t.Fatalf("status: %s", text)
+	}
+	if strings.Contains(text, localToken) {
+		t.Fatal("the token is in the status")
+	}
+	text, isErr = call(t, cs, "api_request", map[string]any{"path": "/api/v1/principal", "via": "local"})
+	if isErr || !strings.Contains(text, `"via":"local"`) || !strings.Contains(text, "user:admin") {
+		t.Fatalf("api_request via=local: %s", text)
+	}
+}

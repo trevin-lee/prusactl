@@ -87,6 +87,34 @@ one line on stdin. The address may also be just its code= value.`,
 		},
 	},
 	{
+		Name:    "local",
+		Args:    "pair [flags] ADDRESS | forget",
+		Summary: "Pair with a Prusa Connect Local server (optional)",
+		Help: `Prusa Connect Local is Prusa's self-hosted server: a printer registers with it
+instead of the cloud, and it serves the camera, firmware commands, and print
+history on your own network. Tools use it after the direct route and before
+Prusa Connect; --via local forces it.
+
+` + "`local pair ADDRESS`" + ` asks the server for a token (ADDRESS is its address, e.g.
+http://prusa-connect.local:8080). It prints a link and a code: open the link,
+sign in to the server's web app, check the code and approve. prusactl waits
+for the approval (up to ten minutes) and saves the token in your keychain, or
+in a private file on machines without one. Nothing is approved for you.
+
+The token asks for read and operate (print, pause, move, list files);
+--read-only asks for read alone, which sees printers and history but can't
+list files or send commands.
+
+` + "`local forget`" + ` removes the saved server and its token. Revoke the token in the
+server's web app as well, under the account's api credentials.`,
+		Flags: []flagSpec{
+			{Name: "name", Value: "NAME", Default: "prusactl", Usage: "the app name the approval page shows"},
+			{Name: "read-only", Usage: "ask for the read scope alone"},
+			{Name: "no-open", Usage: "only print the link; don't start a browser"},
+		},
+		Pos: []posArg{{Label: "action", Kind: "pair forget"}},
+	},
+	{
 		Name:    "logout",
 		Summary: "Forget the Prusa Connect session",
 		Help:    `Removes the saved Prusa Connect session from this computer.`,

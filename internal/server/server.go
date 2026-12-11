@@ -18,6 +18,7 @@ import (
 	"github.com/trevin-lee/prusactl/internal/camera"
 	"github.com/trevin-lee/prusactl/internal/connect"
 	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
 	"github.com/trevin-lee/prusactl/internal/redact"
 
 	"github.com/trevin-lee/prusactl/internal/hint"
@@ -60,6 +61,14 @@ type Server struct {
 	linkErr  error        // why link is nil
 	openLink func() (*link.Client, error)
 
+	// Prusa Connect Local, Prusa's self-hosted server. Like the direct
+	// route it is re-read from the saved pairing now and then (see lcl).
+	localMu     sync.Mutex
+	localClient *local.Client
+	localErr    error
+	localOpened time.Time
+	openLocal   func() (*local.Client, error)
+
 	mcp *mcp.Server
 
 	// The camera: its RTSP address (re-read on each use, like the direct
@@ -80,7 +89,7 @@ type Server struct {
 // New builds the MCP server and registers every tool. lc may be nil, with
 // lcErr explaining why.
 func New(session *auth.Session, cc *connect.Client, lc *link.Client, lcErr error, version string) *Server {
-	s := &Server{session: session, connect: cc, link: lc, linkErr: lcErr, openLink: link.Open, cameraURL: link.LoadCamera, grabber: camera.Grabber{}, fwPoll: 2 * time.Second, fwStall: 2 * time.Minute}
+	s := &Server{session: session, connect: cc, link: lc, linkErr: lcErr, openLink: link.Open, openLocal: openLocalClient(version), cameraURL: link.LoadCamera, grabber: camera.Grabber{}, fwPoll: 2 * time.Second, fwStall: 2 * time.Minute}
 	s.mcp = mcp.NewServer(
 		&mcp.Implementation{Name: "prusactl", Title: "Prusa printer", Version: version},
 		&mcp.ServerOptions{Instructions: instructionsFor()},
@@ -144,7 +153,7 @@ func textResult(format string, args ...any) (*mcp.CallToolResult, any, error) {
 // printerRef is embedded in every per-printer tool input.
 type printerRef struct {
 	Printer string `json:"printer,omitempty" jsonschema:"printer name, serial number, or Connect UUID; optional with a single printer"`
-	Via     string `json:"via,omitempty" jsonschema:"force a route: direct or connect; by default direct is used when the printer is reachable. Tools that only work one way (the camera, dialogs, the queue, history, run_gcode, download_printer_file) refuse the other route rather than ignoring this"`
+	Via     string `json:"via,omitempty" jsonschema:"force a route: direct, local (a self-hosted Prusa Connect Local server) or connect; by default direct is used when the printer is reachable, then local when it is paired, then connect. Tools that can't use a route refuse it rather than ignoring this"`
 }
 
 // pagedRef is a printer reference for list tools, so every list pages the
@@ -248,14 +257,18 @@ func (s *Server) reloadLink() bool {
 // target is where a tool call goes.
 type target struct {
 	direct  bool
+	local   *localTarget // Prusa Connect Local, when set
 	name    string
-	connect printerSummary // when !direct
-	note    string         // why Connect was used although direct is set up
+	connect printerSummary // when neither direct nor local
+	note    string         // why another route was used although direct is set up
 }
 
 func (t target) via() string {
-	if t.direct {
+	switch {
+	case t.direct:
 		return "direct"
+	case t.local != nil:
+		return "local"
 	}
 	return "connect"
 }
@@ -278,15 +291,18 @@ func checkVia(ref printerRef, only string) error {
 	switch via {
 	case "", only:
 		return nil
-	case "direct", "connect":
+	case "direct", "connect", "local":
 		return fmt.Errorf("this only works through %s, so via=%s isn't possible here; leave via out", routeName(only), via)
 	}
-	return fmt.Errorf("via must be direct or connect (got %q)", ref.Via)
+	return fmt.Errorf("via must be direct, local or connect (got %q)", ref.Via)
 }
 
 func routeName(via string) string {
-	if via == "direct" {
+	switch via {
+	case "direct":
 		return "the direct connection (PrusaLink)"
+	case "local":
+		return local.Service
 	}
 	return "Prusa Connect"
 }
@@ -294,8 +310,11 @@ func routeName(via string) string {
 // route picks direct or Connect for a printer reference.
 func (s *Server) route(ctx context.Context, ref printerRef) (target, error) {
 	via := strings.ToLower(strings.TrimSpace(ref.Via))
+	if via == "local" {
+		return target{}, fmt.Errorf("this doesn't go through %s yet, so via=local isn't possible here; leave via out", local.Service)
+	}
 	if via != "" && via != "direct" && via != "connect" {
-		return target{}, fmt.Errorf("via must be direct or connect (got %q)", ref.Via)
+		return target{}, fmt.Errorf("via must be direct, local or connect (got %q)", ref.Via)
 	}
 	var directErr error
 	if via != "connect" {

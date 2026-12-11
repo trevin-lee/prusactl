@@ -59,7 +59,7 @@ func (s *Server) Status(ctx context.Context) map[string]any {
 			}
 		}
 	}
-	return map[string]any{"direct": direct, "connect": cloud, "camera": cam}
+	return map[string]any{"direct": direct, "local": s.localStatus(ctx), "connect": cloud, "camera": cam}
 }
 
 // ConnectPrinters returns the account's printers as Prusa Connect lists them
@@ -82,8 +82,9 @@ func (s *Server) ConnectPrinters(ctx context.Context) ([]map[string]any, error) 
 func (s *Server) addStatusTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name: "connection_status",
-		Description: "How the printer can be reached right now: directly on the local network (PrusaLink) " +
-			"and/or through Prusa Connect, which account is signed in, and whether a local camera (RTSP) is saved. " +
+		Description: "How the printer can be reached right now: directly on the local network (PrusaLink), " +
+			"through a self-hosted Prusa Connect Local server, and/or through Prusa Connect, which account is signed in, " +
+			"and whether a local camera (RTSP) is saved. " +
 			"Says what to set up if neither route works.",
 		Annotations: readOnly("Connection status"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {

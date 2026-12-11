@@ -15,6 +15,7 @@ import (
 
 	"github.com/trevin-lee/prusactl/internal/connect"
 	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
 	"github.com/trevin-lee/prusactl/internal/redact"
 )
 
@@ -23,13 +24,15 @@ type apiInput struct {
 	Path   string            `json:"path" jsonschema:"/api/... for the printer (PrusaLink) or /app/... for Prusa Connect"`
 	Query  map[string]string `json:"query,omitempty" jsonschema:"query-string parameters"`
 	Body   any               `json:"body,omitempty" jsonschema:"JSON request body"`
+	Via    string            `json:"via,omitempty" jsonschema:"local sends an /api/... path to the paired Prusa Connect Local server (e.g. /api/v1/devices) instead of the printer"`
 }
 
 func (s *Server) addAPITool() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name: "api_request",
 		Description: "Call any printer API endpoint directly, for anything the other tools don't cover. Paths " +
-			"starting with /api/ go to the printer itself over the local network (PrusaLink, e.g. /api/v1/status); " +
+			"starting with /api/ go to the printer itself over the local network (PrusaLink, e.g. /api/v1/status), or " +
+			"with via=local to the paired Prusa Connect Local server (its OpenAPI document is at /openapi.json there); " +
 			"paths starting with /app/ go to Prusa Connect as the signed-in user (e.g. PATCH /app/printers/{uuid} for " +
 			"settings, /app/stats/printers/{uuid}/..., /app/teams/{team_id}/files). Credentials in responses are " +
 			"redacted. This is a raw escape hatch for what the other tools don't cover, not a shortcut around them: no " +
@@ -60,12 +63,29 @@ func (s *Server) addAPITool() {
 		if direct {
 			route = "direct"
 		}
+		switch strings.ToLower(strings.TrimSpace(in.Via)) {
+		case "":
+		case "local":
+			if !direct {
+				return nil, nil, fmt.Errorf("with via=local the path must start with /api/, got %q", in.Path)
+			}
+			route = "local"
+		default:
+			return nil, nil, fmt.Errorf("via is local or left out (the path picks the printer or Prusa Connect), got %q", in.Via)
+		}
 		q := u.Query()
 		for k, v := range in.Query {
 			q.Set(k, v)
 		}
 		var resp *http.Response
-		if direct {
+		if route == "local" {
+			lc, lerr := s.lcl()
+			if lerr != nil {
+				return nil, nil, lerr
+			}
+			req := local.Request{Method: method, Path: u.Path, Query: q, JSON: in.Body}
+			resp, err = lc.Do(ctx, req)
+		} else if direct {
 			if s.direct() == nil {
 				return nil, nil, s.directErr()
 			}

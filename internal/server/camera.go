@@ -14,6 +14,7 @@ import (
 	"github.com/trevin-lee/prusactl/internal/camera"
 	"github.com/trevin-lee/prusactl/internal/hint"
 	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
 )
 
 // snapshotter grabs one picture from an RTSP camera; camera.Grabber, with
@@ -33,11 +34,18 @@ type snapshotter interface {
 // the saved RTSP address, grabbed with ffmpeg.
 func (s *Server) cameraSnapshot(ctx context.Context, in snapshotInput) (*mcp.CallToolResult, error) {
 	via := strings.ToLower(strings.TrimSpace(in.Via))
-	if via != "" && via != "direct" && via != "connect" {
-		return nil, fmt.Errorf("via must be direct or connect (got %q)", in.Via)
+	if via != "" && via != "direct" && via != "connect" && via != "local" {
+		return nil, fmt.Errorf("via must be direct, local or connect (got %q)", in.Via)
 	}
 	if via == "connect" {
 		return s.connectSnapshot(ctx, in)
+	}
+	if via == "local" {
+		lc, d, err := s.resolveLocal(ctx, in.Printer)
+		if err != nil {
+			return nil, err
+		}
+		return s.localSnapshot(ctx, &localTarget{client: lc, device: d}, in.CameraID)
 	}
 
 	// Is the printer the user means the directly connected one? Resolve it as
@@ -88,6 +96,16 @@ func (s *Server) cameraSnapshot(ctx context.Context, in snapshotInput) (*mcp.Cal
 
 	if via == "direct" {
 		return nil, fmt.Errorf("no local camera: %w", reason)
+	}
+	// Prusa Connect Local has the camera when the printer registered with it.
+	if lc, d, lerr := s.resolveLocal(ctx, in.Printer); lerr == nil {
+		res, err := s.localSnapshot(ctx, &localTarget{client: lc, device: d}, in.CameraID)
+		if err == nil || !s.session.SignedIn() {
+			return res, err
+		}
+		reason = fmt.Errorf("%v; %s: %v", reason, local.Service, err)
+	} else if !errors.Is(lerr, local.ErrNotConfigured) && !s.session.SignedIn() {
+		return nil, fmt.Errorf("no camera to use: %v; %s: %v", reason, local.Service, lerr)
 	}
 	if !s.session.SignedIn() {
 		return nil, fmt.Errorf("no camera to use: %v; or sign in to Prusa Connect, which has the camera (%s)", reason, hint.Connect())

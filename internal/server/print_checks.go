@@ -74,6 +74,16 @@ func (s *Server) printerState(ctx context.Context, t target) (string, error) {
 		}
 		return st.Printer.State, nil
 	}
+	if t.local != nil {
+		d, _, err := localDetail(ctx, t.local)
+		if err != nil {
+			return "", err
+		}
+		if st := localState(d); st != "" {
+			return st, nil
+		}
+		return "", missingLocal("GET", devicePath("{device_id}"), "state./state")
+	}
 	p, err := s.printerDetail(ctx, t.connect.UUID)
 	if err != nil {
 		return "", err
@@ -95,7 +105,7 @@ func (s *Server) readyToStart(ctx context.Context, t target, plateClear bool) er
 		hint := ""
 		switch state {
 		case "OFFLINE":
-			hint = "; Prusa Connect can't reach it right now"
+			hint = "; " + routeName(t.via()) + " can't reach it right now"
 		case "ATTENTION":
 			hint = "; a question is waiting on its screen, and must be answered before it will take a job"
 		case "PRINTING", "PAUSED", "BUSY":

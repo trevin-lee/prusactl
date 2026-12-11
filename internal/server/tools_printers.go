@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/trevin-lee/prusactl/internal/connect"
 	"github.com/trevin-lee/prusactl/internal/hint"
+	"github.com/trevin-lee/prusactl/internal/local"
 	"github.com/trevin-lee/prusactl/internal/redact"
 )
 
@@ -79,8 +81,8 @@ func (s *Server) addPrinterTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name: "list_printers",
 		Description: "The printers prusactl can reach: the one set up for direct access (with whether it answers " +
-			"right now) and those on the Prusa Connect account, with state, temperatures, filament, job progress, " +
-			"and any dialog on the printer's screen.",
+			"right now), those on a paired Prusa Connect Local server, and those on the Prusa Connect account, with " +
+			"state, temperatures, filament, job progress, and any dialog on the printer's screen.",
 		Annotations: readOnly("List printers"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		out := map[string]any{}
@@ -114,8 +116,13 @@ func (s *Server) addPrinterTools() {
 			}
 			out["connect"] = list
 		}
+		if list, err := s.localPrinterList(ctx); err == nil {
+			out["local"] = list
+		} else if !errors.Is(err, local.ErrNotConfigured) {
+			out["local_error"] = err.Error()
+		}
 		if len(out) == 0 {
-			return nil, nil, fmt.Errorf("nothing is set up yet: %s (direct), or %s", hint.Printer(), hint.Connect())
+			return nil, nil, fmt.Errorf("nothing is set up yet: %s (direct), %s (Prusa Connect Local), or %s", hint.Printer(), hint.Local(), hint.Connect())
 		}
 		return jsonResult(out)
 	})
@@ -127,10 +134,12 @@ func (s *Server) addPrinterTools() {
 			"progress and time remaining. Everything the route itself reported is kept alongside it, so through Prusa " +
 			"Connect that also includes axis positions, fans, speed/flow, filament, nozzle, settings and dialog_info " +
 			"(the dialog on the printer's screen, which respond_to_dialog answers), and directly it includes the " +
-			"printer's own status, info and job records.",
+			"printer's own status, info and job records. Through Prusa Connect Local, status is the server's device " +
+			"record: the flat state tree (\"/temperature/bed\", \"/tools/0/nozzle_temp\", ...), the job, the tools, " +
+			"and the verbs this token may send.",
 		Annotations: readOnly("Get printer status"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in printerRef) (*mcp.CallToolResult, any, error) {
-		t, err := s.route(ctx, in)
+		t, err := s.routeLocal(ctx, in)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -140,6 +149,16 @@ func (s *Server) addPrinterTools() {
 				return nil, nil, err
 			}
 			return jsonResult(withVia(t, st))
+		}
+		if t.local != nil {
+			d, raw, err := localDetail(ctx, t.local)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonResult(withVia(t, map[string]any{
+				"status":  redactRaw(raw),
+				"summary": summarizeLocal(d, time.Now()),
+			}))
 		}
 		var out json.RawMessage
 		if err := s.connect.Get(ctx, printerPath(t.connect.UUID), nil, &out); err != nil {
@@ -158,8 +177,9 @@ func (s *Server) addPrinterTools() {
 			"failures. It is the only way to check the plate yourself: plate_clear is just your say-so. " +
 			"Where the picture comes from: the printer's own camera API if it has one; else " +
 			"the camera's RTSP stream, if its address is saved (prusactl setup --camera rtsp://<camera-ip>/live, or " +
-			"PRUSACTL_CAMERA_URL), grabbed with ffmpeg, which must be installed; else Prusa Connect. via=direct " +
-			"forces the first two, via=connect forces Connect. Reports where the image came from and how old it is.",
+			"PRUSACTL_CAMERA_URL), grabbed with ffmpeg, which must be installed; else a paired Prusa Connect Local " +
+			"server; else Prusa Connect. via=direct forces the first two, via=local the server, via=connect Connect. " +
+			"Reports where the image came from and how old it is.",
 		Annotations: readOnly("Camera snapshot"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in snapshotInput) (*mcp.CallToolResult, any, error) {
 		res, err := s.cameraSnapshot(ctx, in)

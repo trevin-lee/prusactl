@@ -36,3 +36,8 @@ func Connect() string {
 	}
 	return "run `prusactl login` in a terminal"
 }
+
+// Local says how to pair prusactl with a Prusa Connect Local server.
+func Local() string {
+	return "run `prusactl local pair <server address>` in a terminal, then approve the request in the server's web app"
+}

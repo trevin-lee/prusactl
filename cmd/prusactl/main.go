@@ -97,6 +97,12 @@ func run(ctx context.Context, args []string) error {
 		return completionCommand(rest)
 	case "setup":
 		return setup(ctx, rest)
+	case "local":
+		opts, pos, err := cmd.parse(rest)
+		if err != nil {
+			return err
+		}
+		return localCommand(ctx, opts, pos)
 	}
 
 	session := auth.NewSession()
@@ -471,6 +477,17 @@ func status(ctx context.Context, srv *server.Server, lc *link.Client) error {
 		fmt.Printf("Printer (direct):  %s: not reachable (%v)\n", direct["host"], direct["error"])
 	default:
 		fmt.Printf("Printer (direct):  not set up: %v\n", orText(direct["setup"], direct["error"]))
+	}
+
+	if lcl, _ := st["local"].(map[string]any); lcl["configured"] == true {
+		switch {
+		case lcl["reachable"] == true:
+			fmt.Printf("Connect Local:     %v, paired as %v\n", lcl["url"], lcl["user"])
+		default:
+			fmt.Printf("Connect Local:     %v: not usable (%v)\n", lcl["url"], lcl["error"])
+		}
+	} else if e, ok := lcl["error"]; ok {
+		fmt.Printf("Connect Local:     not usable: %v\n", e)
 	}
 
 	if cloud["signed_in"] == true {

@@ -103,4 +103,8 @@ where most failures start):
   start prints blind unless they say to.
 - **Some things are Connect-only** (dialogs, queue, history, telemetry); others
   direct-only (`run_gcode`, `download_printer_file`). Errors name the route.
+  A printer on a self-hosted Prusa Connect Local server (`via: "local"`) has the
+  camera, commands, print control, files and history there too; pairing it
+  (`prusactl local pair`) needs a person to approve it in the server's web app,
+  so never try to approve it yourself.
 - **Never print secrets.** Tool output is redacted; keep it that way.

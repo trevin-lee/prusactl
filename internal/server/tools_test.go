@@ -262,9 +262,13 @@ func TestViaIsRefusedWhenImpossible(t *testing.T) {
 		{tool: "get_camera_snapshot", via: "direct", want: "no local camera"},
 		{tool: "get_queue", via: "direct", want: "only works through Prusa Connect"},
 		{tool: "respond_to_dialog", via: "direct", want: "only works through Prusa Connect", args: map[string]any{"button": "Yes"}},
-		{tool: "get_printer", via: "bogus", want: "via must be direct or connect"},
-		{tool: "get_queue", via: "bogus", want: "via must be direct or connect"},
-		{tool: "run_gcode", via: "bogus", want: "via must be direct or connect", args: map[string]any{"gcode": "M115"}},
+		{tool: "get_printer", via: "bogus", want: "via must be direct, local or connect"},
+		{tool: "get_queue", via: "bogus", want: "via must be direct, local or connect"},
+		{tool: "run_gcode", via: "bogus", want: "via must be direct, local or connect", args: map[string]any{"gcode": "M115"}},
+		{tool: "run_gcode", via: "local", want: "only works through the direct connection", args: map[string]any{"gcode": "M115"}},
+		{tool: "get_queue", via: "local", want: "only works through Prusa Connect"},
+		{tool: "upload_file", via: "local", want: "via=local isn't possible here", args: map[string]any{"local_path": filepath.Join(t.TempDir(), "x.bgcode")}},
+		{tool: "get_printer", via: "local", want: "no Prusa Connect Local server is paired"},
 	} {
 		args := map[string]any{"via": tc.via}
 		for k, v := range tc.args {
