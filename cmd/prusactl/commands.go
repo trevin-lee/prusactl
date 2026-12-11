@@ -47,13 +47,19 @@ func printersCmd(ctx context.Context, o options, pos []string) error {
 		for _, p := range rows(m, "connect") {
 			list = append(list, row{"connect", p})
 		}
+		for _, p := range rows(m, "local") {
+			if sum, ok := p["summary"].(map[string]any); ok && field(p, "connect_state") == "" {
+				p["connect_state"] = field(sum, "state")
+			}
+			list = append(list, row{"local", p})
+		}
 		// The direct route reaches one printer, so it answers with that one
 		// rather than a list of them.
 		if one, ok := m["direct"].(map[string]any); ok && len(one) > 0 {
 			list = append(list, row{"direct", one})
 		}
 		if len(list) == 0 {
-			fmt.Println("No printers. Run `prusactl setup` for the one on your network, or `prusactl login` for a Prusa Connect account.")
+			fmt.Println("No printers. Run `prusactl setup` for the one on your network, `prusactl local pair` for a Prusa Connect Local server, or `prusactl login` for a Prusa Connect account.")
 			return nil
 		}
 		fmt.Printf("%-24s %-8s %s\n", "NAME", "ROUTE", "STATE / ADDRESS")
@@ -728,12 +734,14 @@ func cmdCmd(ctx context.Context, o options, pos []string) error {
 		if len(rest) != 1 {
 			return errors.New("cmd status: usage: prusactl cmd status COMMAND-ID")
 		}
-		id, err := strconv.ParseInt(rest[0], 10, 64)
-		if err != nil {
-			return fmt.Errorf("cmd status: %q is not a command id", rest[0])
-		}
 		args := printerArgs(o)
-		args["command_id"] = id
+		// Prusa Connect numbers its commands; Prusa Connect Local names them
+		// with text.
+		if id, err := strconv.ParseInt(rest[0], 10, 64); err == nil {
+			args["command_id"] = id
+		} else {
+			args["id"] = rest[0]
+		}
 		return runTool(ctx, "get_command", args, o.on("json"), func(raw json.RawMessage) error {
 			m := decodeMap(raw)
 			fmt.Printf("%s %s is %s\n", field(m, "command_id"), field(m, "command"), field(m, "state"))

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **Prusa Connect Local.** A printer that registered with Prusa's self-hosted
+  server instead of the cloud is reached through it: `prusactl local pair
+  ADDRESS` asks the server for a token, prints a link and a code, and waits
+  while someone approves it in the server's web app (RFC 8628 device
+  authorization; prusactl never approves anything itself). The token is saved
+  in the keychain and the address in `local.json`; `prusactl local forget`
+  removes both. Tools try the direct route first, then Prusa Connect Local,
+  then Prusa Connect, and `via: "local"` (`--via local`) forces it.
+  `get_printer`, `list_printers`, `connection_status`, `get_camera_snapshot`,
+  `list_supported_commands`, `send_command`, `get_command`, `control_print`,
+  `start_print`, `list_printer_files`, `delete_printer_files`,
+  `get_transfers`, `list_jobs`, `get_job` and `api_request` (with
+  `via: "local"`) work through it; the plate check and the busy-printer checks
+  apply as on the other routes. Commands are the server's verbs:
+  `SET_CHAMBER_LED_INTENSITY` is sent as `core.command.set_chamber_led_intensity`,
+  with its arguments as text. `PRUSACTL_LOCAL_URL` and `PRUSACTL_LOCAL_TOKEN`
+  override the saved pairing.
+
 ## 0.3.0 (2026-10-10)
 
 - `prusactl firmware` and the `get_firmware_status` and `update_firmware` tools,

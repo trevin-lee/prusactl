@@ -178,7 +178,9 @@ prusactl reaches the printer two ways, and each tool picks one:
 | On-screen dialogs, queue, history, events | ❌ | ✅ |
 
 The direct route is used whenever the printer answers. Otherwise, or for
-Connect-only features, the tool goes through Connect. Results from tools that
+Connect-only features, the tool goes through Connect. A printer that uses a
+self-hosted Prusa Connect Local server instead of the cloud is reached through
+that server (see [Prusa Connect Local](#prusa-connect-local)). Results from tools that
 can take either route say which one they used (`via`); the rest always use the
 route their feature needs.
 
@@ -211,6 +213,40 @@ code never hands those options to the TLS layer. The Buddy3D camera serves plain
 RTSP, so this costs nothing there. Residual risk: plain RTSP sends the video unencrypted, so anyone on your network
 can watch it; keep the camera off untrusted
 networks.
+
+### Prusa Connect Local
+
+Prusa Connect Local is Prusa's self-hosted server: a printer registers with it
+instead of with connect.prusa3d.com, and it serves a documented REST API
+(`/api/v1`, with its OpenAPI document at `/openapi.json` on the server). Pair
+prusactl with it once:
+
+```sh
+prusactl local pair http://prusa-connect.local:8080
+```
+
+It prints a link and a code. Open the link, sign in to the server's web app,
+check the code and approve the request; prusactl waits up to ten minutes and
+saves the token in the keychain. It asks for the `read` and `operate` scopes
+(`--read-only` asks for `read` alone, which can't list files or send
+commands). `prusactl local forget` removes the saved server and token; revoke
+the token in the server's web app too.
+
+Once paired, tools go direct first, then through Prusa Connect Local, then
+through Prusa Connect, and `--via local` (`via: "local"`) forces the server.
+Through it work: printer status and the printer list, the camera, firmware
+commands (`list_supported_commands`, `send_command`, `get_command`), pause,
+resume and stop, starting a file already on the printer, listing and deleting
+files, transfers, and print history. Commands are the server's verbs, named in
+Connect's style: `prusactl cmd send SET_CHAMBER_LED_INTENSITY
+chamber.led_intensity=50` sends `core.command.set_chamber_led_intensity`.
+`api_request` with `via: "local"` sends an `/api/...` path to the server.
+
+Not through it yet: uploading a file (`upload_file`; the direct route does it),
+`run_gcode` (the server's own `/gcode` endpoint is a different, live console
+and needs a grant an operator doesn't hold), `respond_to_dialog` (send
+`DIALOG_ACTION` with `send_command`), downloading a file, the queue, telemetry
+history, events, cloud files and firmware updates.
 
 ### Signing in to Prusa Connect
 
@@ -278,6 +314,7 @@ printer you can leave it out. `via: "direct"` or `via: "connect"` forces a route
 ```text
 prusactl setup [ADDRESS]           connect directly to the printer on your network
 prusactl login [--manual]          optional: sign in to Prusa Connect
+prusactl local pair ADDRESS|forget optional: pair with a Prusa Connect Local server
 prusactl logout                    forget the Prusa Connect session
 prusactl status                    printer state and how it is reachable
 prusactl mcp                       run the MCP server on stdio
@@ -386,6 +423,8 @@ Firmware goes through Prusa Connect only, so you need `prusactl login`.
 | `PRUSACTL_KEYRING=file` | Keep credentials in `secrets.json` (mode 0600) instead of the OS keychain |
 | `PRUSACTL_CAMERA_URL` | Override the saved camera's RTSP address, e.g. `rtsp://192.168.1.60/live` |
 | `PRUSACTL_CONFIG` | Alternate config file (default: `prusactl/config.json` in the OS config dir) |
+| `PRUSACTL_LOCAL_URL`, `PRUSACTL_LOCAL_TOKEN` | Override the paired Prusa Connect Local server and its token |
+| `PRUSACTL_LOCAL_CONFIG` | Alternate file for the paired server (default: `prusactl/local.json` in the OS config dir) |
 | `PRUSA_CONNECT_URL`, `PRUSA_ACCOUNT_URL` | Connect and Prusa Account origins |
 | `PRUSA_CLIENT_ID`, `PRUSA_REDIRECT_URI` | The OAuth client (default: the Connect web app's) |
 

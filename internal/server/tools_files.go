@@ -19,6 +19,7 @@ import (
 
 	"github.com/trevin-lee/prusactl/internal/connect"
 	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
 )
 
 type listFilesInput struct {
@@ -222,11 +223,18 @@ func (s *Server) addFileTools() {
 		Description: "Browse files on the printer's own storage (USB drive). Without path, lists the storages.",
 		Annotations: readOnly("List printer files"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listFilesInput) (*mcp.CallToolResult, any, error) {
-		t, err := s.route(ctx, in.printerRef)
+		t, err := s.routeLocal(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
 		}
 		dir := strings.TrimSpace(in.Path)
+		if t.local != nil {
+			out, err := localFolder(ctx, t.local, dir, in.Limit, in.Offset)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonResult(withVia(t, map[string]any{"files": out}))
+		}
 		var out json.RawMessage
 		switch {
 		case t.direct && dir == "":
@@ -268,9 +276,22 @@ func (s *Server) addFileTools() {
 		if len(in.Paths) == 0 {
 			return nil, nil, errors.New("paths is empty")
 		}
-		t, err := s.route(ctx, in.printerRef)
+		t, err := s.routeLocal(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
+		}
+		if t.local != nil {
+			for i, p := range in.Paths {
+				err := t.local.client.JSON(ctx, local.Request{Method: http.MethodDelete, Path: devicePath(t.local.device.ID, "files"),
+					Query: url.Values{"path": {localFilePath(p)}}}, nil)
+				if err != nil {
+					if i == 0 {
+						return nil, nil, fmt.Errorf("could not delete %s: %w", p, err)
+					}
+					return nil, nil, fmt.Errorf("deleted %s; could not delete %s: %w", strings.Join(in.Paths[:i], ", "), p, err)
+				}
+			}
+			return jsonResult(withVia(t, map[string]any{"deleted": in.Paths}))
 		}
 		if t.direct {
 			for i, p := range in.Paths {
@@ -413,12 +434,28 @@ func (s *Server) addFileTools() {
 			"camera or the user before setting it.",
 		Annotations: mutating("Start print", false),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in startPrintInput) (*mcp.CallToolResult, any, error) {
-		t, err := s.route(ctx, in.printerRef)
+		t, err := s.routeLocal(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
 		}
 		if err := s.readyToStart(ctx, t, in.PlateClear); err != nil {
 			return nil, nil, err
+		}
+		if t.local != nil {
+			var resp struct {
+				Path    string             `json:"path"`
+				Command localCommandResult `json:"command"`
+			}
+			if err := t.local.client.Post(ctx, devicePath(t.local.device.ID, "print"), map[string]any{"path": in.Path}, &resp); err != nil {
+				return nil, nil, err
+			}
+			if !resp.Command.OK {
+				return nil, nil, fmt.Errorf("%s refused to start %s: %s", t.name, in.Path,
+					firstNonEmpty(resp.Command.MachineReason, resp.Command.FaultCode, resp.Command.Answer, "no reason given"))
+			}
+			out := startReport(s.startedState(ctx, t))
+			out["started"] = firstNonEmpty(resp.Path, in.Path)
+			return jsonResult(withVia(t, out))
 		}
 		if t.direct {
 			path, err := link.FilePath(in.Path)
@@ -528,9 +565,29 @@ func (s *Server) addFileTools() {
 		Description: "File transfers to the printer that are in progress (with progress), plus, through Prusa Connect, files waiting in its download queue.",
 		Annotations: readOnly("File transfers"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in printerRef) (*mcp.CallToolResult, any, error) {
-		t, err := s.route(ctx, in)
+		t, err := s.routeLocal(ctx, in)
 		if err != nil {
 			return nil, nil, err
+		}
+		if t.local != nil {
+			var tr struct {
+				Items *[]map[string]any `json:"items"`
+			}
+			if err := t.local.client.Get(ctx, devicePath(t.local.device.ID, "transfers"), nil, &tr); err != nil {
+				return nil, nil, err
+			}
+			if tr.Items == nil {
+				return nil, nil, missingLocal("GET", devicePath("{device_id}", "transfers"), "items")
+			}
+			var running, ended []map[string]any
+			for _, x := range *tr.Items {
+				if end, _ := x["ended_at"].(string); end == "" {
+					running = append(running, x)
+				} else if len(ended) < 5 {
+					ended = append(ended, x)
+				}
+			}
+			return jsonResult(withVia(t, map[string]any{"running": running, "recent": ended}))
 		}
 		if t.direct {
 			var tr json.RawMessage

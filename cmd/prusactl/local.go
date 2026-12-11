@@ -1,0 +1,101 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/trevin-lee/prusactl/internal/local"
+	"github.com/trevin-lee/prusactl/internal/secret"
+)
+
+// localCommand pairs prusactl with a Prusa Connect Local server, or forgets it.
+func localCommand(ctx context.Context, o options, pos []string) error {
+	act, rest, err := action("local", pos, "pair", "forget")
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return errors.New("local: usage: prusactl local pair ADDRESS | prusactl local forget (see `prusactl help local`)")
+	}
+	if act == "forget" {
+		if len(rest) > 0 || o.given("name") || o.given("read-only") || o.given("no-open") {
+			return errors.New("local forget: takes no arguments or flags")
+		}
+		cfg, err := local.Saved()
+		if errors.Is(err, local.ErrNotConfigured) {
+			fmt.Println("No Prusa Connect Local server is paired.")
+			return nil
+		}
+		if err := local.Forget(); err != nil {
+			return err
+		}
+		fmt.Printf("Forgot %s and its token. Revoke the token in the server's web app too.\n", cfg.URL)
+		return nil
+	}
+
+	if len(rest) != 1 {
+		return errors.New("local pair: usage: prusactl local pair [flags] ADDRESS, e.g. http://prusa-connect.local:8080")
+	}
+	origin, err := local.NormalizeURL(rest[0])
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(o.str("name"))
+	if name == "" {
+		name = "prusactl"
+	}
+	scopes := []string{local.ScopeRead, local.ScopeOperate}
+	if o.on("read-only") {
+		scopes = []string{local.ScopeRead}
+	}
+	cfg := local.Config{URL: origin}
+	c := local.New(cfg, "")
+	c.UserAgent = "prusactl/" + buildVersion()
+	p, err := c.StartPairing(ctx, name, scopes)
+	if err != nil {
+		return fmt.Errorf("asking %s for a token: %w", origin, err)
+	}
+	link := p.VerificationURIComplete
+	if link == "" {
+		link = p.VerificationURI
+	}
+	if strings.HasPrefix(link, "/") {
+		link = origin + link
+	}
+	// The link goes to stdout on a line of its own, so a script or an agent
+	// can pick it out; everything around it goes to stderr.
+	fmt.Fprintf(os.Stderr, "Open this link, sign in to the server, check that it shows the code %s, and approve %q (%s):\n",
+		p.UserCode, name, strings.Join(scopes, ", "))
+	fmt.Println(link)
+	if !o.on("no-open") && openBrowser(link) == nil {
+		fmt.Fprintln(os.Stderr, "(Opened it in your browser.)")
+	}
+	fmt.Fprintf(os.Stderr, "Waiting for the approval (up to %s)...\n", time.Duration(p.ExpiresIn)*time.Second)
+	cred, err := c.WaitForApproval(ctx, p, nil)
+	if err != nil {
+		return err
+	}
+	cfg.Subject, cfg.Scopes, cfg.ExpiresAt = cred.Subject, cred.Scopes, cred.ExpiresAt
+	if err := cfg.SaveToken(cred.Token); err != nil {
+		return fmt.Errorf("saving the token: %w", err)
+	}
+	prev, prevErr := local.Saved()
+	if err := local.Save(cfg); err != nil {
+		return err
+	}
+	if prevErr == nil && prev.URL != cfg.URL {
+		// One server at a time: don't leave the old token behind.
+		_ = local.Config{URL: prev.URL}.DeleteToken()
+		fmt.Printf("This replaces %s.\n", prev.URL)
+	}
+	fmt.Printf("Paired with %s (%s). The token is saved in %s", origin, strings.Join(cred.Scopes, ", "), secret.Where())
+	if !cred.ExpiresAt.IsZero() {
+		fmt.Printf(" and works until %s", cred.ExpiresAt.Local().Format(time.DateOnly))
+	}
+	fmt.Println(".")
+	return nil
+}

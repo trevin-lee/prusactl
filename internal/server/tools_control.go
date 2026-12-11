@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/trevin-lee/prusactl/internal/connect"
 	"github.com/trevin-lee/prusactl/internal/link"
+	"github.com/trevin-lee/prusactl/internal/local"
 )
 
 // supportedCommand is one entry of /app/printers/{uuid}/supported-commands.
@@ -313,22 +315,44 @@ type dialogInput struct {
 
 type getCommandInput struct {
 	printerRef
-	CommandID int64 `json:"command_id" jsonschema:"id returned by an async send_command"`
+	CommandID int64  `json:"command_id,omitempty" jsonschema:"id returned by an async send_command through Prusa Connect"`
+	ID        string `json:"id,omitempty" jsonschema:"through Prusa Connect Local: the command_id send_command returned, which is text"`
 }
 
 func (s *Server) addControlTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name: "list_supported_commands",
-		Description: "List every command this printer's firmware accepts through Connect: its arguments (name, type, unit, " +
+		Description: "List every command this printer's firmware accepts through Prusa Connect Local or Prusa Connect: its arguments (name, type, unit, " +
 			"default, required) and the printer states it may run in (executable_from_state). This is the full control " +
 			"surface of the printer: movement, homing, temperatures, fans, speed/flow, filament load/unload, mesh bed " +
 			"leveling, file and folder management, printer-ready flags, resets, and G-code snippets from the team library.",
 		Annotations: readOnly("List printer commands"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listCommandsInput) (*mcp.CallToolResult, any, error) {
-		p, err := s.connectPrinter(ctx, in.printerRef)
+		t, err := s.familyTarget(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
 		}
+		if t.local != nil {
+			cmds, err := localCommands(ctx, t.local)
+			if err != nil {
+				return nil, nil, err
+			}
+			if in.ExecutableNow {
+				// The server publishes no per-state rules; what this token may
+				// send is the closest it says.
+				kept := cmds[:0]
+				for _, c := range cmds {
+					if c["allowed"] == true {
+						kept = append(kept, c)
+					}
+				}
+				cmds = kept
+			}
+			state, _ := s.printerState(ctx, t)
+			return jsonResult(withVia(t, map[string]any{"state": state, "commands": cmds,
+				"note": "allowed says whether this token may send the command; the printer still refuses one its state doesn't allow"}))
+		}
+		p := t.connect
 		cmds, err := s.supportedCommands(ctx, p.UUID)
 		if err != nil {
 			return nil, nil, err
@@ -358,13 +382,29 @@ func (s *Server) addControlTools() {
 			"printer to acknowledge. Physical commands (MOVE, HOME, heating, filament, MESH_BED_LEVELING) act on real hardware: " +
 			"check get_printer and the camera first. After a finished or stopped print, START_PRINT, HOME, MOVE, MOVE_Z and " +
 			"MESH_BED_LEVELING also need plate_clear=true, as start_print does. SET_PRINTER_READY tells Connect the plate is " +
-			"clear, so it is itself that confirmation: send it only after looking.",
+			"clear, so it is itself that confirmation: send it only after looking. Through Prusa Connect Local the " +
+			"command is one of its verbs (SET_CHAMBER_LED_INTENSITY is core.command.set_chamber_led_intensity; either " +
+			"spelling works), kwargs use the argument names list_supported_commands shows, and the server answers " +
+			"once the printer has.",
 		Annotations: mutating("Send printer command", true),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sendCommandInput) (*mcp.CallToolResult, any, error) {
-		p, err := s.connectPrinter(ctx, in.printerRef)
+		t, err := s.familyTarget(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
 		}
+		if t.local != nil {
+			if needsPlateCheck(commandName(verbFor(in.Command))) {
+				if err := s.plateCheck(ctx, t, in.PlateClear); err != nil {
+					return nil, nil, err
+				}
+			}
+			res, err := s.runLocalCommand(ctx, t.local, in.Command, in.Kwargs)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonResult(withVia(t, map[string]any{"result": res}))
+		}
+		p := t.connect
 		if needsPlateCheck(in.Command) {
 			if err := s.plateCheck(ctx, target{name: p.Name, connect: p}, in.PlateClear); err != nil {
 				return nil, nil, err
@@ -383,10 +423,28 @@ func (s *Server) addControlTools() {
 			"that happened to it: CREATED (accepted), EMIT (sent to the printer), FINISHED, or REJECTED.",
 		Annotations: readOnly("Get command status"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getCommandInput) (*mcp.CallToolResult, any, error) {
-		p, err := s.connectPrinter(ctx, in.printerRef)
+		t, err := s.familyTarget(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
 		}
+		if t.local != nil {
+			id := strings.TrimSpace(in.ID)
+			if id == "" && in.CommandID != 0 {
+				id = strconv.FormatInt(in.CommandID, 10)
+			}
+			if id == "" {
+				return nil, nil, errors.New("pass id: the command_id Prusa Connect Local returned")
+			}
+			var out json.RawMessage
+			if err := t.local.client.Get(ctx, "/api/v1/commands/"+local.PathEscape(id), nil, &out); err != nil {
+				if local.IsStatus(err, http.StatusNotImplemented) {
+					return nil, nil, fmt.Errorf("%s keeps no command history (no history provider is configured), so it can't say what became of a command; send_command already reports the printer's answer", local.Service)
+				}
+				return nil, nil, err
+			}
+			return jsonResult(withVia(t, map[string]any{"command": redactRaw(out)}))
+		}
+		p := t.connect
 		res, err := s.commandProgress(ctx, p, in.CommandID)
 		if err != nil {
 			return nil, nil, err
@@ -408,9 +466,26 @@ func (s *Server) addControlTools() {
 		default:
 			return nil, nil, actionError(in.Action)
 		}
-		t, err := s.route(ctx, in.printerRef)
+		t, err := s.routeLocal(ctx, in.printerRef)
 		if err != nil {
 			return nil, nil, err
+		}
+		if t.local != nil {
+			before, err := s.printerState(ctx, t)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !busyState(before) {
+				return nil, nil, fmt.Errorf("%s has no job to %s; it is %s", t.name, action, before)
+			}
+			if action == "resume" && before != "PAUSED" {
+				return nil, nil, fmt.Errorf("%s's job is %s; only a paused print resumes. A question on its screen is answered with send_command DIALOG_ACTION", t.name, before)
+			}
+			res, err := s.runLocalCommand(ctx, t.local, action+"_print", nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			return jsonResult(withVia(t, map[string]any{"action": action, "state_before": before, "result": res}))
 		}
 		if t.direct {
 			var job struct {
