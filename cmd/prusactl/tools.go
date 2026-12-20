@@ -142,6 +142,16 @@ var spellings = []spelling{
 	{"; pass version", "pass version", "pass --version"},
 	{"or delete it through Prusa Connect with",
 		`delete it through Prusa Connect with via="connect"`, "delete it through Prusa Connect with --via connect"},
+	{"pass the cursor the previous page returned, not an offset",
+		"pass the cursor the previous page returned, not an offset", "pass --cursor from the previous page, not --offset"},
+	{"; leave states out",
+		"leave states out", "leave --state out"},
+	{"pages jobs by offset, not cursor; leave cursor out",
+		"pages jobs by offset, not cursor; leave cursor out", "pages jobs by --offset, not --cursor; leave --cursor out"},
+	{"pass id: the job id list_jobs shows for Prusa Connect Local",
+		"pass id: the job id list_jobs shows for Prusa Connect Local", "pass the job id shown by `prusactl jobs` for Prusa Connect Local"},
+	{"pass job_id: the numeric job id list_jobs shows for Prusa Connect",
+		"pass job_id: the numeric job id list_jobs shows for Prusa Connect", "pass the numeric job id shown by `prusactl jobs` for Prusa Connect"},
 	// via=connect and via=direct reach the reader interpolated, so they are
 	// rewritten on their own rather than as part of a sentence.
 	{"", "via=connect", "--via connect"},
@@ -309,17 +319,20 @@ func decodeMap(raw json.RawMessage) map[string]any {
 	return m
 }
 
-// stamp turns one of Connect's epoch seconds into a local time. Anything that
-// isn't a time is handed back unchanged, so a missing field prints as itself.
+// stamp turns Connect's epoch seconds or Connect Local's RFC 3339 time into a
+// local time. Anything that isn't a time is handed back unchanged, so a missing
+// field prints as itself.
 func stamp(v string) string {
 	if v == "" {
 		return ""
 	}
-	secs, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return v
+	if secs, err := strconv.ParseFloat(v, 64); err == nil {
+		return time.Unix(int64(secs), 0).Local().Format(time.DateTime)
 	}
-	return time.Unix(int64(secs), 0).Local().Format(time.DateTime)
+	if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return ts.Local().Format(time.DateTime)
+	}
+	return v
 }
 
 // numbers pulls the readings out of one of Connect's sparse data series,

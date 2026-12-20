@@ -10,14 +10,24 @@ import (
 	"time"
 )
 
-// stamp turns Connect's epoch seconds into a time a person reads. Anything
-// that isn't a time comes back unchanged, so a field the API stopped sending
-// prints as itself instead of as 1970.
+// stamp turns Connect's epoch seconds or Connect Local's RFC 3339 timestamps
+// into a time a person reads. Anything that isn't a time comes back unchanged,
+// so a field the API stopped sending prints as itself instead of as 1970.
 func TestStampOnlyConvertsTimes(t *testing.T) {
 	want := time.Unix(1790653558, 0).Local().Format(time.DateTime)
 	for _, in := range []string{"1790653558", "1790653558.077908"} {
 		if got := stamp(in); got != want {
 			t.Errorf("stamp(%q) = %q, want %q", in, got, want)
+		}
+	}
+	wantRFC := time.Date(2026, 8, 26, 9, 14, 5, 0, time.UTC).Local().Format(time.DateTime)
+	for _, in := range []string{
+		"2026-08-26T09:14:05Z",
+		"2026-08-26T09:14:05.123Z",
+		"2026-08-26T11:14:05+02:00",
+	} {
+		if got := stamp(in); got != wantRFC {
+			t.Errorf("stamp(%q) = %q, want %q", in, got, wantRFC)
 		}
 	}
 	for _, in := range []string{"", "FINISHED", "not a time"} {
@@ -196,6 +206,16 @@ func TestRewritesReachTheReaderAsFlags(t *testing.T) {
 			"--via connect isn't possible here; leave --via out"},
 		{"/tmp/x.bgcode already exists; set overwrite to replace it", "add --overwrite to replace it"},
 		{"the account has 2 printers; pass printer as one of: a, b", "pass --printer as one of"},
+		{"Prusa Connect Local pages its history by cursor: pass the cursor the previous page returned, not an offset",
+			"pass --cursor from the previous page, not --offset"},
+		{"Prusa Connect Local can't filter its history by state; leave states out",
+			"leave --state out"},
+		{"Prusa Connect pages jobs by offset, not cursor; leave cursor out",
+			"pages jobs by --offset, not --cursor; leave --cursor out"},
+		{"pass id: the job id list_jobs shows for Prusa Connect Local",
+			"pass the job id shown by `prusactl jobs` for Prusa Connect Local"},
+		{"pass job_id: the numeric job id list_jobs shows for Prusa Connect",
+			"pass the numeric job id shown by `prusactl jobs` for Prusa Connect"},
 	} {
 		if got := asFlags(errors.New(tc.in)).Error(); !strings.Contains(got, tc.want) {
 			t.Errorf("asFlags(%q)\n = %q\nwant it to contain %q", tc.in, got, tc.want)
