@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -53,39 +55,36 @@ func localCommand(ctx context.Context, o options, pos []string) error {
 		scopes = []string{local.ScopeRead}
 	}
 	cfg := local.Config{URL: origin}
-	c := local.New(cfg, "")
-	c.UserAgent = "prusactl/" + buildVersion()
-	p, err := c.StartPairing(ctx, name, scopes)
+	client := local.New(cfg, "")
+	client.UserAgent = "prusactl/" + buildVersion()
+	pairing, err := client.StartPairing(ctx, name, scopes)
 	if err != nil {
 		return fmt.Errorf("asking %s for a token: %w", origin, err)
 	}
-	link := p.VerificationURIComplete
-	if link == "" {
-		link = p.VerificationURI
-	}
-	if strings.HasPrefix(link, "/") {
-		link = origin + link
+	link, err := verificationLink(origin, pairing)
+	if err != nil {
+		return err
 	}
 	// The link goes to stdout on a line of its own, so a script or an agent
 	// can pick it out; everything around it goes to stderr.
 	fmt.Fprintf(os.Stderr, "Open this link, sign in to the server, check that it shows the code %s, and approve %q (%s):\n",
-		p.UserCode, name, strings.Join(scopes, ", "))
+		pairing.UserCode, name, strings.Join(scopes, ", "))
 	fmt.Println(link)
 	if !o.on("no-open") && openBrowser(link) == nil {
 		fmt.Fprintln(os.Stderr, "(Opened it in your browser.)")
 	}
-	fmt.Fprintf(os.Stderr, "Waiting for the approval (up to %s)...\n", time.Duration(p.ExpiresIn)*time.Second)
-	cred, err := c.WaitForApproval(ctx, p, nil)
+	fmt.Fprintf(os.Stderr, "Waiting for the approval (up to %s)...\n", time.Duration(pairing.ExpiresIn)*time.Second)
+	cred, err := client.WaitForApproval(ctx, pairing, nil)
 	if err != nil {
 		return err
 	}
 	cfg.Subject, cfg.Scopes, cfg.ExpiresAt = cred.Subject, cred.Scopes, cred.ExpiresAt
 	if err := cfg.SaveToken(cred.Token); err != nil {
-		return fmt.Errorf("saving the token: %w", err)
+		return saveTokenErr(origin, cred, name, err)
 	}
 	prev, prevErr := local.Saved()
 	if err := local.Save(cfg); err != nil {
-		return err
+		return saveConfigErr(origin, cred, name, err)
 	}
 	if prevErr == nil && prev.URL != cfg.URL {
 		// One server at a time: don't leave the old token behind.
@@ -98,4 +97,124 @@ func localCommand(ctx context.Context, o options, pos []string) error {
 	}
 	fmt.Println(".")
 	return nil
+}
+
+// verificationLink resolves the server's pairing URL against the trusted origin.
+// Relative paths and matching-host URLs (including http behind an HTTPS proxy)
+// keep their path and query on origin; other hosts and schemes are rejected.
+func verificationLink(origin string, pairing *local.Pairing) (string, error) {
+	originURL, err := url.Parse(origin)
+	if err != nil || originURL.Host == "" || (originURL.Scheme != "http" && originURL.Scheme != "https") {
+		return "", fmt.Errorf("invalid server origin: %q", origin)
+	}
+	rawLink := strings.TrimSpace(pairing.VerificationURIComplete)
+	if rawLink == "" {
+		rawLink = strings.TrimSpace(pairing.VerificationURI)
+	}
+	if rawLink == "" {
+		return "", fmt.Errorf("%s answered the pairing request without a verification link", local.Service)
+	}
+	if strings.Contains(rawLink, "\\") {
+		return "", fmt.Errorf("%s returned an invalid verification link", local.Service)
+	}
+	linkURL, err := url.Parse(rawLink)
+	if err != nil || linkURL.Opaque != "" || linkURL.User != nil {
+		return "", fmt.Errorf("%s returned an invalid verification link", local.Service)
+	}
+	if linkURL.Scheme == "" && linkURL.Host == "" {
+		if strings.HasPrefix(linkURL.Path, "//") || (linkURL.Path == "" && linkURL.RawQuery == "") {
+			return "", fmt.Errorf("%s returned an invalid verification link", local.Service)
+		}
+		return originURL.ResolveReference(linkURL).String(), nil
+	}
+	if linkURL.Scheme == "" {
+		return "", fmt.Errorf("%s returned a verification link without a scheme", local.Service)
+	}
+	if linkURL.Scheme != "http" && linkURL.Scheme != "https" {
+		return "", fmt.Errorf("%s returned a verification link with unsupported scheme %q", local.Service, linkURL.Scheme)
+	}
+	// Defense in depth: only open links on the origin the user chose, so a
+	// misconfigured proxy or hostile server cannot redirect approval elsewhere.
+	if !strings.EqualFold(linkURL.Hostname(), originURL.Hostname()) {
+		return "", fmt.Errorf("%s returned a verification link for unexpected host %q (expected %q)",
+			local.Service, linkURL.Host, originURL.Host)
+	}
+	if linkURL.Scheme == "https" && originURL.Scheme == "http" {
+		// Keep HTTPS rather than downgrading. Treat omitted and explicit
+		// standard ports (80/443) consistently and reject mismatched ports.
+		originPort, linkPort := effectivePort(originURL), effectivePort(linkURL)
+		if originPort == "80" && linkPort == "443" {
+			host := originURL.Hostname()
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			linkURL.Host = host
+		} else if linkPort == originPort {
+			linkURL.Host = net.JoinHostPort(originURL.Hostname(), linkPort)
+		} else {
+			return "", fmt.Errorf("%s returned a verification link for unexpected host %q (expected %q)",
+				local.Service, linkURL.Host, originURL.Host)
+		}
+	} else {
+		linkURL.Scheme = originURL.Scheme
+		linkURL.Host = originURL.Host
+	}
+	return linkURL.String(), nil
+}
+
+// effectivePort returns linkURL's explicit port, or the standard port for http/https.
+func effectivePort(linkURL *url.URL) string {
+	if port := linkURL.Port(); port != "" {
+		return port
+	}
+	if linkURL.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+// credentialLabel names the approved credential using only public fields
+// (never its token).
+func credentialLabel(cred *local.Credential, fallback string) string {
+	var name, id string
+	if cred != nil {
+		name = strings.TrimSpace(cred.Name)
+		id = strings.TrimSpace(cred.ID)
+	}
+	if name == "" {
+		name = strings.TrimSpace(fallback)
+	}
+	label := "the credential"
+	if name != "" {
+		label = fmt.Sprintf("the %q credential", name)
+	}
+	if id != "" {
+		label += fmt.Sprintf(" (ID %q)", id)
+	}
+	return label
+}
+
+// saveTokenErr explains how to recover after saving an approved token fails.
+func saveTokenErr(origin string, cred *local.Credential, fallbackName string, err error) error {
+	label := credentialLabel(cred, fallbackName)
+	if errors.Is(err, secret.ErrFileCleanup) {
+		return fmt.Errorf("saving the token: %w; pairing was approved and the token was stored, but cleanup failed (local config was not updated). Revoke %s under api credentials at %s, fix the file error, and pair again",
+			err, label, origin)
+	}
+	remedy := "Fix the credential storage error"
+	if errors.Is(err, secret.ErrKeyring) {
+		remedy = "Fix the credential store error or explicitly opt in to PRUSACTL_KEYRING=file (plaintext secrets.json, mode 0600),"
+	}
+	return fmt.Errorf("saving the token: %w; pairing was approved. Revoke %s under api credentials at %s. %s and pair again",
+		err, label, origin, remedy)
+}
+
+// saveConfigErr explains how to recover after saving local.json fails
+// following token approval and storage.
+func saveConfigErr(origin string, cred *local.Credential, fallbackName string, err error) error {
+	label := credentialLabel(cred, fallbackName)
+	where := secret.Where()
+	account := "local-token:" + origin
+	return fmt.Errorf("saving the config: %w; pairing was approved and the token was saved in %s. Revoke %s under api credentials at %s, manually remove entry %q from %s if unused, fix the config error, and pair again",
+		err, where, label, origin, account, where)
 }
